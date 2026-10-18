@@ -50,6 +50,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Lib/tmc2209.c
     Core/Lib/motor_pid.c
     Core/Lib/motor_stepper.c
+    Core/Lib/can.c
+    Core/Lib/motor_can.c
 )
 
 # Add include paths

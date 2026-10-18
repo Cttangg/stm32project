@@ -65,7 +65,7 @@ extern DMA_HandleTypeDef hdma_usart3_tx;
 extern UART_HandleTypeDef huart1;
 extern UART_HandleTypeDef huart3;
 /* USER CODE BEGIN EV */
-
+extern CAN_HandleTypeDef hcan;
 /* USER CODE END EV */
 
 /******************************************************************************/
@@ -319,5 +319,30 @@ void USART3_IRQHandler(void)
 }
 
 /* USER CODE BEGIN 1 */
+
+/* CAN1 中断: TX / RX0 / RX1 / SCE(错误) 统一交 HAL 分发.
+   注意: STM32F103 上 CAN1_TX 与 USB_HP 共用中断向量(19),
+   CAN1_RX0 与 USB_LP 共用中断向量(20), 向量表里的名字是
+   USB_HP_CAN1_TX_IRQHandler / USB_LP_CAN1_RX0_IRQHandler,
+   必须用这两个名字, 否则中断落到 Default_Handler(死循环). */
+void USB_HP_CAN1_TX_IRQHandler(void)
+{
+  HAL_CAN_IRQHandler(&hcan);
+}
+
+void USB_LP_CAN1_RX0_IRQHandler(void)
+{
+  HAL_CAN_IRQHandler(&hcan);
+}
+
+void CAN1_RX1_IRQHandler(void)
+{
+  HAL_CAN_IRQHandler(&hcan);
+}
+
+void CAN1_SCE_IRQHandler(void)
+{
+  HAL_CAN_IRQHandler(&hcan);
+}
 
 /* USER CODE END 1 */

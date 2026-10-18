@@ -16,6 +16,7 @@ extern "C" {
 extern const Midi_Song SONG_XiaoXingXing;   /* 小星星 */
 extern const Midi_Song SONG_MoLihua;        /* 茉莉花 (前四句) */
 extern const Midi_Song SONG_LanHuaCao;      /* 兰花草 (前八句) */
+extern const Midi_Song SONG_HappyBirthday;  /* 生日歌 (循环) */
 
 #ifdef __cplusplus
 }

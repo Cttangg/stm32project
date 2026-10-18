@@ -26,6 +26,8 @@
 #include "tmc2209.h"
 #include "motor_pid.h"
 #include "motor_stepper.h"
+#include "can.h"
+#include "motor_can.h"
 #include <string.h>
 #include <stdlib.h>
 /* USER CODE END Includes */
@@ -70,6 +72,8 @@ static uint32_t g_last_ctrl = 0;   /* PID 更新节拍 */
 #define CMD_BUF_SIZE 64
 static char     g_cmd_buf[CMD_BUF_SIZE];
 static uint16_t g_cmd_len = 0;
+/* 编码器健康巡检节拍 */
+static uint32_t g_last_health = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -123,6 +127,17 @@ static void send_putdeg(float deg) {
     send_putfloat(deg);
 }
 
+/* 输出 4 位十六进制, 如 "0x2001" */
+static void send_puthex16(uint16_t v) {
+    const char *h = "0123456789ABCDEF";
+    char b[5];
+    int i;
+    for (i = 0; i < 4; i++) b[i] = h[(v >> (12 - 4 * i)) & 0xF];
+    b[4] = 0;
+    send_str("0x");
+    send_str(b);
+}
+
 /* ── 串口命令行 (Linux tty 风格) ── */
 static void send_line(const char *s) {
     send_str(s);
@@ -146,6 +161,46 @@ static void motor_cmd_process(char *line) {
         send_line("  pos <deg 0-360>      set PID target & lock");
         send_line("  pid on/off           enable/disable PID");
         send_line("  pkp <v> pki <v> pkd <v>   online tune gains");
+        send_line("  can                  show CAN status/registers");
+        send_line("  node <1-127>         set CAN node id (RAM)");
+        send_line("  cantx                send one TPDO1 now (TX test)");
+        return;
+    }
+    if (strcmp(cmd, "can") == 0) {
+        const MotorCAN_Info *ci = MotorCAN_GetInfo();
+        const CAN_Stats *cs = CAN_GetStats();
+        send_str("CAN node="); send_putdec(ci->node_id);
+        send_str(" state=");  send_putdec(ci->state);
+        send_str(" online="); send_putdec(ci->online);
+        send_line("");
+        send_str("  fault="); send_puthex16(ci->fault_code);
+        send_str(" reg=");     send_puthex16(ci->fault_reg);
+        send_str(" rx=");      send_putdec(cs->rx_frames);
+        send_str(" tx=");      send_putdec(cs->tx_frames);
+        send_str(" txerr=");   send_putdec(cs->tx_fail);
+        send_line("");
+        send_str("  busoff="); send_putdec(cs->bus_off);
+        send_str(" lost=");    send_putdec(cs->busoff_count);
+        send_str(" tec=");     send_putdec(cs->tec);
+        send_str(" rec=");     send_putdec(cs->rec);
+        send_line("");
+        send_str("  MCR="); send_puthex16((uint16_t)hcan.Instance->MCR);
+        send_str(" MSR=");  send_puthex16((uint16_t)hcan.Instance->MSR);
+        send_str(" TSR=");  send_puthex16((uint16_t)hcan.Instance->TSR);
+        send_str(" ESR=");  send_puthex16((uint16_t)hcan.Instance->ESR);
+        send_line("");
+        return;
+    }
+    if (strcmp(cmd, "cantx") == 0) {
+        MotorCAN_SendTpdo1Now();   /* 立即发一帧 TPDO1, 验证发送通路 */
+        send_line("OK: TPDO1 sent");
+        return;
+    }
+    if (strcmp(cmd, "node") == 0) {
+        v = strtol(arg, NULL, 10);
+        if (v < 1 || v > 127) { send_line("ERR: node 1..127"); return; }
+        MotorCAN_SetNodeId((uint8_t)v);
+        send_str("OK: node="); send_putdec(MotorCAN_GetNodeId()); send_line("");
         return;
     }
     if (strcmp(cmd, "enable") == 0) {
@@ -309,12 +364,9 @@ int main(void)
           if (MT6701_Init() == 0) { ok = 1; break; }
           HAL_Delay(100);
       }
-      if (!ok) {
-          send_str("FAILED (no sensor?)\r\n");
-          while (1) { UART_Task(); }
-      }
+      /* 编码器缺失不再死等: 继续初始化 CAN, 由健康巡检上报故障 (需求 d) */
+      send_str(ok ? "OK\r\n" : "FAILED (no sensor? CAN still up)\r\n");
   }
-  send_str("OK\r\n");
 
   /* 注册电机 X 实例: 绑定 CubeMX 生成的 GPIO (MX_GPIO_Init 已配好引脚/时钟) */
   TMC2209_Init(&motor_x, &(TMC2209_PinConfig){
@@ -344,6 +396,18 @@ int main(void)
   MotorPID_Init(&g_pid);
   g_last_ctrl = HAL_GetTick();
   g_last_report = HAL_GetTick();
+
+  /* CAN 从机: 500kbps + 协议层 (节点号见 MOTOR_CAN_NODE_ID) */
+  send_str("CAN node ");
+  send_putdec(MOTOR_CAN_NODE_ID);
+  send_str(": ");
+  if (CAN_Init(MOTOR_CAN_NODE_ID) != CAN_OK) {
+      send_str("FAILED\r\n");
+  } else {
+      send_str("OK (500kbps)\r\n");
+  }
+  MotorCAN_Init(&motor_x, &g_pid, MOTOR_CAN_NODE_ID);
+  g_last_health = HAL_GetTick();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -354,21 +418,55 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
     UART_Task();
+    MotorCAN_Task();
+
+    /* 50ms 编码器健康巡检: I2C 锁死/无应答 → 上报故障 (并尝试总线恢复) */
+    if (HAL_GetTick() - g_last_health >= 50) {
+        uint8_t hs;
+        g_last_health = HAL_GetTick();
+        hs = MT6701_CheckHealth();
+        if (hs == 1) {
+            MotorCAN_RaiseFault(MCAN_FAULT_I2C_LOCK, MCAN_FR_I2C);
+            MotorCAN_ClearFault(MCAN_FR_ENC_MISS);
+        } else if (hs == 2) {
+            MotorCAN_RaiseFault(MCAN_FAULT_ENC_MISSING, MCAN_FR_ENC_MISS);
+            MotorCAN_ClearFault(MCAN_FR_I2C);
+        } else {
+            MotorCAN_ClearFault(MCAN_FR_I2C);
+            MotorCAN_ClearFault(MCAN_FR_ENC_MISS);
+        }
+    }
 
     /* 5ms PID 更新: 读角度 → PID → 更新速度参考.
-       STEP 脉冲由硬件定时器独立生成, 此处只更新定时器频率/方向, 不阻塞 */
+       STEP 脉冲由硬件定时器独立生成, 此处只更新定时器频率/方向, 不阻塞.
+       注意: 仅当 PID 使能时才用 vel_ref 驱动步进引擎, 否则会把手动
+       MotorStepper_MoveSteps('step' 命令) 起的脉冲在 5ms 内 Stop 掉. */
     if (HAL_GetTick() - g_last_ctrl >= 5) {
         uint32_t dt_ms = HAL_GetTick() - g_last_ctrl;
+        float fb;
         g_last_ctrl = HAL_GetTick();
-        MotorPID_Update(&g_pid, MT6701_ReadDegrees(), (float)dt_ms * 0.001f);
-        MotorStepper_SetVelocity(g_pid.vel_ref);
+
+        if (g_pid.pos_mode == MOTOR_PID_CONT) {
+            int32_t turns = 0;
+            fb = MT6701_ReadMultiTurn(&turns) + (float)turns * 360.0f;  /* 连续角 deg */
+        } else {
+            fb = MT6701_ReadDegrees();                                  /* 单圈角 deg */
+        }
+
+        /* 无效读数不喂 PID (读失败/器件缺失时 ReadDegrees 返回 0.0, 不可当有效角) */
+        if (MT6701_IsHealthy()) {
+            MotorPID_Update(&g_pid, fb, (float)dt_ms * 0.001f);
+            if (g_pid.enabled) {
+                MotorStepper_SetVelocity(g_pid.vel_ref);
+            }
+        }
     }
 
     /* 每 10ms 输出 VOFA+ firewater:
        angle,target,error,vel_cmd,vel_ref,d_term,i_term */
     if (HAL_GetTick() - g_last_report >= 10) {
         g_last_report = HAL_GetTick();
-        send_putfloat(MT6701_ReadDegrees());
+        send_putfloat(g_pid.current);   /* 与 PID 同源 (单圈/连续模式自适应) */
         send_str(",");
         send_putfloat(g_pid.target);
         send_str(",");
@@ -442,10 +540,10 @@ static void MX_CAN_Init(void)
 
   /* USER CODE END CAN_Init 1 */
   hcan.Instance = CAN1;
-  hcan.Init.Prescaler = 16;
+  hcan.Init.Prescaler = 9;
   hcan.Init.Mode = CAN_MODE_NORMAL;
   hcan.Init.SyncJumpWidth = CAN_SJW_1TQ;
-  hcan.Init.TimeSeg1 = CAN_BS1_1TQ;
+  hcan.Init.TimeSeg1 = CAN_BS1_6TQ;
   hcan.Init.TimeSeg2 = CAN_BS2_1TQ;
   hcan.Init.TimeTriggeredMode = DISABLE;
   hcan.Init.AutoBusOff = DISABLE;

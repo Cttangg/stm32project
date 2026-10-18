@@ -82,8 +82,15 @@ float MT6701_ReadRadians(void);
  * @brief  读取累积圈数和圈内角度 (多圈跟踪)
  * @param  turns  输出: 累计整圈数 (带符号)
  * @return 圈内角度 (0~360°)
+ * @note   I2C 读失败时不更新圈数 (无效读数保护)
  */
 float MT6701_ReadMultiTurn(int32_t *turns);
+
+/** @brief 当前累计圈数 (带符号, 多圈跟踪状态) */
+int32_t MT6701_GetTurns(void);
+
+/** @brief 把当前圈数清零 (以当前点重新作为 0 圈参考) */
+void MT6701_ResetTurns(void);
 
 /**
  * @brief  检查磁铁是否正常
@@ -108,6 +115,30 @@ int MT6701_SetZeroPosition(void);
  * @param  level: MT6701_CTRL_FILTER_LOW / MED / HIGH
  */
 void MT6701_SetFilter(uint8_t level);
+
+/* ========================================================================= */
+/*  健康监测 (供 CAN 故障上报 / I2C 总线自恢复使用)                           */
+/* ========================================================================= */
+
+/** @brief 连续读失败达到该阈值即视为异常 (偶发错误忽略) */
+#define MT6701_ERR_THRESHOLD   3
+
+/**
+ * @brief  健康检查 + 自动 I2C 总线恢复 (9 脉冲 + STOP)
+ * @retval 0 = 正常
+ * @retval 1 = I2C 总线锁死 (已尝试恢复, 之后恢复正常)
+ * @retval 2 = 编码器无应答 (未接线/未上电)
+ */
+uint8_t MT6701_CheckHealth(void);
+
+/** @brief 1=正常 0=异常 (连续失败 >= 阈值) */
+uint8_t MT6701_IsHealthy(void);
+
+/** @brief 累计读失败次数 */
+uint32_t MT6701_GetErrorCount(void);
+
+/** @brief 连续失败次数 (0=正常) */
+uint32_t MT6701_GetConsecutiveErrors(void);
 
 #ifdef __cplusplus
 }

@@ -99,9 +99,9 @@ int main(void)
   MX_GPIO_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-  /* 绑定发声模块到 TIM3_CH2 (计数时钟 1MHz), 按配置播放《兰花草》 */
+  /* 绑定发声模块到 TIM3_CH2 (计数时钟 1MHz), 按配置循环播放《生日歌》 */
   Buzzer_Init(&htim3, TIM_CHANNEL_2, 1000000U);
-  Midi_PlayEx(&SONG_LanHuaCao, &s_midi_cfg);
+  Midi_PlayEx(&SONG_HappyBirthday, &s_midi_cfg);
   /* USER CODE END 2 */
 
   /* Infinite loop */

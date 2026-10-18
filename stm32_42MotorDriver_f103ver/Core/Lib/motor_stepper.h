@@ -24,12 +24,21 @@
 extern "C" {
 #endif
 
+/* ========================================================================= */
+/*  方向极性 (闭环负反馈: 正速度必须使编码器角度增大)                          */
+/*   0 = 正速度 → DIR=CCW, 负速度 → DIR=CW  (默认)                             */
+/*   1 = 正速度 → DIR=CW,  负速度 → DIR=CCW (反向; 换相/换编码器方向时使用)    */
+/*   若设目标角增大而电机反跑 (闭环发散), 翻转此宏即可.                        */
+/* ========================================================================= */
+#define MOTOR_DIR_INVERT  0
+
 /** @brief 初始化 STEP 定时器 + NVIC (在 TMC2209_Init 之后调用) */
 void MotorStepper_Init(TMC2209_HandleTypeDef *motor, TIM_HandleTypeDef *htim);
 
 /**
  * @brief 设置 STEP 速度并启动/更新 (非阻塞)
- * @param steps_per_sec 正=CCW(角度增大), 负=CW(角度减小), 0=停止
+ * @param steps_per_sec 正=角度增大, 负=角度减小, 0=停止
+ *                       (DIR 极性由 MOTOR_DIR_INVERT 决定, 见文件顶部)
  *                     速度改变/方向切换内部处理, 不阻塞
  */
 void MotorStepper_SetVelocity(float steps_per_sec);

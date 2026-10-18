@@ -131,3 +131,37 @@ const Midi_Song SONG_LanHuaCao = {
   },
   .notes = lanhuacao_notes,
 };
+
+/* ===================== 《生日歌》 (循环播放) =====================
+ * 1=C 3/4 弱起, 简谱:
+ *   5 5 | 6 5 1 | 7 -  (Happy birthday to you)
+ *   5 5 | 6 5 2 | 1 -  (Happy birthday to you)
+ *   5 5 | 5 3 1 | 7 -  (Happy birthday dear ___)
+ *   4 4 | 3 1 2 | 1 -  (Happy birthday to you)
+ * 弱起两音为八分音符, 每句末音为附点二分音符 (24 tick).
+ */
+static const Midi_Note birthday_notes[] = {
+  /* Happy birthday to you */
+  NOTE(N_G4, 4), NOTE(N_G4, 4), NOTE(N_A4, 8), NOTE(N_G4, 8), NOTE(N_C5, 8), NOTE(N_B4, 24),
+  /* Happy birthday to you */
+  NOTE(N_G4, 4), NOTE(N_G4, 4), NOTE(N_A4, 8), NOTE(N_G4, 8), NOTE(N_D5, 8), NOTE(N_C5, 24),
+  /* Happy birthday dear ___ */
+  NOTE(N_G4, 4), NOTE(N_G4, 4), NOTE(N_G5, 8), NOTE(N_E5, 8), NOTE(N_C5, 8), NOTE(N_B4, 24),
+  /* Happy birthday to you */
+  NOTE(N_F5, 4), NOTE(N_F5, 4), NOTE(N_E5, 8), NOTE(N_C5, 8), NOTE(N_D5, 8), NOTE(N_C5, 24),
+};
+
+const Midi_Song SONG_HappyBirthday = {
+  .header = {
+    .magic          = MIDI_MAGIC,
+    .version        = MIDI_VERSION,
+    .bpm            = 100U,
+    .ticks_per_beat = 8U,
+    .note_count     = sizeof(birthday_notes) / sizeof(birthday_notes[0]),
+    .gap_ms         = 20U,
+    .loop           = 1U,          /* 循环播放 */
+    .title          = "Happy Birthday",
+    .artist         = "Trad.",
+  },
+  .notes = birthday_notes,
+};

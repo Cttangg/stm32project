@@ -82,9 +82,15 @@ void MotorStepper_SetVelocity(float steps_per_sec) {
     TMC2209_Dir dir;
     float rate;
 
-    if (steps_per_sec > 0.0f)      { dir = TMC2209_DIR_CCW; rate =  steps_per_sec; }
-    else if (steps_per_sec < 0.0f) { dir = TMC2209_DIR_CW;  rate = -steps_per_sec; }
-    else                           { MotorStepper_Stop(); return; }
+    if (steps_per_sec > 0.0f) {
+        dir  = MOTOR_DIR_INVERT ? TMC2209_DIR_CW  : TMC2209_DIR_CCW;
+        rate = steps_per_sec;
+    } else if (steps_per_sec < 0.0f) {
+        dir  = MOTOR_DIR_INVERT ? TMC2209_DIR_CCW : TMC2209_DIR_CW;
+        rate = -steps_per_sec;
+    } else {
+        MotorStepper_Stop(); return;
+    }
 
     /* 方向切换: 停表(ISR 不再触发) → 设 DIR → 重启时首个周期天然提供 DIR setup time */
     if (g_direction != (uint8_t)dir) {

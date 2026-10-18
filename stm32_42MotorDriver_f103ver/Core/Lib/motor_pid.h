@@ -51,6 +51,12 @@ typedef enum {
 } MotorPID_State;
 
 /* ========================================================================= */
+/*  位置模式 (单圈卷绕 / 连续多圈)                                             */
+/* ========================================================================= */
+#define MOTOR_PID_WRAP   1u   /* 单圈: 误差卷绕 ±180° (原行为, 默认) */
+#define MOTOR_PID_CONT   0u   /* 连续: 多圈/直线, 不卷绕 */
+
+/* ========================================================================= */
 /*  控制器实例                                                                 */
 /* ========================================================================= */
 typedef struct {
@@ -66,12 +72,16 @@ typedef struct {
     float comp_max_err;   /* 死区补偿窗口上界 deg (enter<|err|<max 时叠加最小速度) */
     float stiction_comp;  /* 静摩擦补偿最小速度 steps/s */
     float hold_velocity;  /* HOLDING 时允许的微小输出 steps/s (默认 0) */
+    float vel_ff;         /* 速度前馈 steps/s (来自 CAN RPDO2, 与 PID 输出叠加) */
+
+    /* ── 位置模式 ── */
+    uint8_t       pos_mode;  /* MOTOR_PID_WRAP(单圈) / MOTOR_PID_CONT(连续) */
 
     /* ── 状态 ── */
     uint8_t       enabled;
     MotorPID_State state;
     float   steps_per_rev;  /* 当前细分对应的每圈步数 (切换 ms 时更新) */
-    float   target;          /* deg */
+    float   target;          /* deg (单圈 0~360 / 连续可负可多圈) */
     float   current;         /* deg, 最近测量 */
     float   integral;        /* deg·s */
     float   last_current;    /* deg, 用于测量微分 */
@@ -102,10 +112,16 @@ void  MotorPID_SetTarget(MotorPID *p, float target_deg);
 /** @brief 停止控制 (状态→DISABLED) */
 void  MotorPID_Disable(MotorPID *p);
 
+/**
+ * @brief 设置位置模式 (须在 SetTarget 之前 / 切模式时调用)
+ * @param pos_mode MOTOR_PID_WRAP(单圈) / MOTOR_PID_CONT(连续)
+ */
+void  MotorPID_SetMode(MotorPID *p, uint8_t pos_mode);
+
 /** @brief 查询目标角度 deg */
 float MotorPID_GetTarget(const MotorPID *p);
 
-/** @brief 查询当前误差 deg (已卷绕 [-180,180]) */
+/** @brief 查询当前误差 deg (按 pos_mode 卷绕/不卷绕) */
 float MotorPID_GetError(const MotorPID *p);
 
 /**

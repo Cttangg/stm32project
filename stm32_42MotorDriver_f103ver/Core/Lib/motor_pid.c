@@ -19,12 +19,18 @@ static float wrap180(float deg) {
     return deg;
 }
 
+/* 按位置模式决定误差是否卷绕: 单圈卷绕, 连续不卷绕 */
+static float axis_error(const MotorPID *p, float e) {
+    return (p->pos_mode == MOTOR_PID_WRAP) ? wrap180(e) : e;
+}
+
 void MotorPID_Init(MotorPID *p) {
     /* 默认按 1/32 细分标定 (开机即 1/32, 无需重标定).
-       PID 增益为用户实测整定值; 死区补偿推过静摩擦, 消除微小静差 */
-    p->kp = 1500.0f;        /* (steps/s)/deg */
-    p->ki = 100.0f;         /* (steps/s)/(deg·s) 消除稳态误差 */
-    p->kd = 125.0f;         /* steps/deg, D-on-measurement 阻尼 */
+       F103 环内延迟较大 (I2C 100kHz 阻塞读 + 5ms 控制周期), 增益须比 F407 低一个
+       数量级, 否则 P/D 输出饱和并进入极限环 (逼近错误角度/不收敛). 实测 ÷10 稳定. */
+    p->kp = 150.0f;         /* (steps/s)/deg */
+    p->ki = 10.0f;          /* (steps/s)/(deg·s) 消除稳态误差 */
+    p->kd = 12.5f;          /* steps/deg, D-on-measurement 阻尼 */
     p->d_alpha       = 0.8f;
     p->max_speed     = 19200.0f;   /* steps/s (~3 rev/s = 1080°/s @1/32) */
     p->max_accel     = 96000.0f;   /* steps/s² (0.2s 达最大) */
@@ -33,7 +39,9 @@ void MotorPID_Init(MotorPID *p) {
     p->comp_max_err   = 0.5f;      /* deg, 死区补偿窗口上界 */
     p->stiction_comp  = 150.0f;    /* steps/s @1/32, 静摩擦补偿最小速度 */
     p->hold_velocity  = 0.0f;      /* steps/s */
+    p->vel_ff         = 0.0f;      /* steps/s, 主机外环前馈 (默认 0) */
 
+    p->pos_mode   = MOTOR_PID_WRAP;  /* 兼容默认: 单圈 */
     p->enabled    = 0;
     p->state      = MOTOR_PID_DISABLED;
     p->steps_per_rev = STEPS_PER_REV;   /* 默认 1/32: 6400 */
@@ -83,10 +91,22 @@ void MotorPID_Disable(MotorPID *p) {
     p->filtered_vel = 0.0f;
 }
 
+void MotorPID_SetMode(MotorPID *p, uint8_t pos_mode) {
+    if (pos_mode == p->pos_mode) return;
+    p->pos_mode = (pos_mode == MOTOR_PID_CONT) ? MOTOR_PID_CONT : MOTOR_PID_WRAP;
+    /* 切模式防跳变: 目标对齐当前, 清积分/斜坡, 避免误差突变满速 */
+    p->target       = p->current;
+    p->last_current = p->current;
+    p->integral     = 0.0f;
+    p->filtered_vel = 0.0f;
+    p->vel_cmd      = 0.0f;
+    p->vel_ref      = 0.0f;
+}
+
 float MotorPID_GetTarget(const MotorPID *p) { return p->target; }
 
 float MotorPID_GetError(const MotorPID *p) {
-    return wrap180(p->target - p->current);
+    return axis_error(p, p->target - p->current);
 }
 
 void MotorPID_Update(MotorPID *p, float angle_deg, float dt) {
@@ -101,7 +121,7 @@ void MotorPID_Update(MotorPID *p, float angle_deg, float dt) {
         return;
     }
 
-    err = wrap180(p->target - angle_deg);
+    err = axis_error(p, p->target - angle_deg);
 
     /* ── D 项: 测量速度微分 (D-on-measurement) + 低通 + 限幅 ── */
     if (dt > 0.0001f) {
@@ -155,6 +175,8 @@ void MotorPID_Update(MotorPID *p, float angle_deg, float dt) {
         if (err >  p->deadband_enter && err <  p->comp_max_err) out += p->stiction_comp;
         else if (err < -p->deadband_enter && err > -p->comp_max_err) out -= p->stiction_comp;
     }
+
+    out += p->vel_ff;    /* 主机外环速度前馈 (CAN RPDO2), 与 PID 输出叠加 */
 
     if (out >  p->max_speed) { out =  p->max_speed; p->output_saturated = 1; }
     else if (out < -p->max_speed) { out = -p->max_speed; p->output_saturated = 1; }
