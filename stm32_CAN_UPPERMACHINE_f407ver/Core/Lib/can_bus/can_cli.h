@@ -14,16 +14,25 @@
 #define __CAN_CLI_H
 
 #include "can_master.h"
+#include "can_group.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 /**
- * @brief 绑定主站实例并注册逐字节接收帧 (在 UART_Open 之后调用)
- * @note  解析在 UART_Task() 的帧回调中执行, 无需额外的 Task 函数
+ * @brief 绑定主站/组实例并注册逐字节接收帧 (在 UART_Open 之后调用)
+ * @note  解析在 UART_Task() 的帧回调中执行
  */
-void CanCli_Init(CanMaster *m);
+void CanCli_Init(CanMaster *m, CanGroup *g);
+
+/** @brief 兼容旧入口: 推进 Motion_Task; main 也可直接调用 Motion_Task */
+void CanCli_Task(void);
+
+/** @brief 是否存在活动自动运动请求 (诊断/停机取消) */
+uint8_t CanCli_PendingMotion(void);
+/** @brief 取消活动自动运动请求 (转发 Motion_Stop) */
+void CanCli_CancelPendingMotion(void);
 
 #ifdef __cplusplus
 }

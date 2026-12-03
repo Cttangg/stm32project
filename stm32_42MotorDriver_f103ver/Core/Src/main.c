@@ -23,9 +23,11 @@
 /* USER CODE BEGIN Includes */
 #include "mt6701.h"
 #include "uart.h"
+#include "relay_control.h"
 #include "tmc2209.h"
 #include "motor_pid.h"
 #include "motor_stepper.h"
+#include "motor_feedback.h"
 #include "can.h"
 #include "motor_can.h"
 #include <string.h>
@@ -55,11 +57,8 @@ I2C_HandleTypeDef hi2c1;
 TIM_HandleTypeDef htim3;
 
 UART_HandleTypeDef huart1;
-UART_HandleTypeDef huart3;
 DMA_HandleTypeDef hdma_usart1_rx;
 DMA_HandleTypeDef hdma_usart1_tx;
-DMA_HandleTypeDef hdma_usart3_rx;
-DMA_HandleTypeDef hdma_usart3_tx;
 
 /* USER CODE BEGIN PV */
 static uint32_t g_last_report = 0;
@@ -74,6 +73,8 @@ static char     g_cmd_buf[CMD_BUF_SIZE];
 static uint16_t g_cmd_len = 0;
 /* 编码器健康巡检节拍 */
 static uint32_t g_last_health = 0;
+/* 反馈采样调度 (dt 对应相邻有效样本; 长间隔/坐标失效禁止自动追旧目标) */
+static MotorFeedback g_fb;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -83,7 +84,6 @@ static void MX_DMA_Init(void);
 static void MX_CAN_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_USART1_UART_Init(void);
-static void MX_USART3_UART_Init(void);
 static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 
@@ -163,6 +163,8 @@ static void motor_cmd_process(char *line) {
         send_line("  pkp <v> pki <v> pkd <v>   online tune gains");
         send_line("  can                  show CAN status/registers");
         send_line("  node <1-127>         set CAN node id (RAM)");
+        send_line("  profile 0/1          gimbal / gantry parameter set");
+        send_line("  group [0-255]        show/set CAN group id (v1.4)");
         send_line("  cantx                send one TPDO1 now (TX test)");
         return;
     }
@@ -172,6 +174,7 @@ static void motor_cmd_process(char *line) {
         send_str("CAN node="); send_putdec(ci->node_id);
         send_str(" state=");  send_putdec(ci->state);
         send_str(" online="); send_putdec(ci->online);
+        send_str(" profile="); send_putdec(MotorCAN_GetProfile());
         send_line("");
         send_str("  fault="); send_puthex16(ci->fault_code);
         send_str(" reg=");     send_puthex16(ci->fault_reg);
@@ -203,21 +206,47 @@ static void motor_cmd_process(char *line) {
         send_str("OK: node="); send_putdec(MotorCAN_GetNodeId()); send_line("");
         return;
     }
+    if (strcmp(cmd, "profile") == 0) {
+        v = strtol(arg, NULL, 10);
+        if (v != 0 && v != 1) { send_line("ERR: profile 0/1"); return; }
+        MotorCAN_SetProfile((uint8_t)v);
+        send_str("OK: profile="); send_putdec(MotorCAN_GetProfile()); send_line("");
+        return;
+    }
+    if (strcmp(cmd, "group") == 0) {
+        if (*arg) {
+            v = strtol(arg, NULL, 10);
+            if (v < 0 || v > 255) { send_line("ERR: group 0..255"); return; }
+            MotorCAN_SetGroupId((uint8_t)v);
+        }
+        send_str("group="); send_putdec(MotorCAN_GetGroupId());
+        send_str(" armed/fault="); send_putdec(MotorCAN_GetGroupStatus());
+        send_line("");
+        return;
+    }
     if (strcmp(cmd, "enable") == 0) {
         v = strtol(arg, NULL, 10);
-        if (v) { TMC2209_Enable(&motor_x); }
-        else { MotorStepper_Stop(); TMC2209_Disable(&motor_x); }
+        if (v) {
+            if (!MotorCAN_IsMotionAllowed()) {
+                send_line("ERR: NMT/stop/fault latch blocks enable");
+                return;
+            }
+            TMC2209_Enable(&motor_x);
+        } else {
+            MotorPID_Disable(&g_pid);
+            MotorStepper_Stop();
+            TMC2209_Disable(&motor_x);
+        }
         send_str("OK: enabled="); send_putdec(motor_x.enabled); send_line("");
         return;
     }
     if (strcmp(cmd, "ms") == 0) {
-        int old_ms = 8, new_ms = 8;
+        int new_ms = 8;
         v = strtol(arg, NULL, 10);
-        switch (motor_x.microstep) {   /* 当前细分 → 数值 */
-            case TMC2209_MICROSTEP_16: old_ms = 16; break;
-            case TMC2209_MICROSTEP_32: old_ms = 32; break;
-            case TMC2209_MICROSTEP_64: old_ms = 64; break;
-            default: old_ms = 8; break;
+        /* 运动中改细分会改变物理位移换算, 必须先停 */
+        if (g_pid.enabled || MotorStepper_IsRunning()) {
+            send_line("ERR: stop motion before changing microstep");
+            return;
         }
         switch (v) {
             case 8:  TMC2209_SetMicrostep(&motor_x, TMC2209_MICROSTEP_8);  new_ms = 8;  break;
@@ -226,16 +255,20 @@ static void motor_cmd_process(char *line) {
             case 64: TMC2209_SetMicrostep(&motor_x, TMC2209_MICROSTEP_64); new_ms = 64; break;
             default: send_line("ERR: ms must be 8/16/32/64"); return;
         }
-        /* 细分变化 → PID 重标定 (速度/增益按比例, 物理行为不变) */
-        if (new_ms != old_ms)
-            MotorPID_RescaleMicrostep(&g_pid, (float)old_ms, (float)new_ms);
+        /* 细分只影响 deg/s → steps/s 换算层, 不改 PID 参数 */
+        MotorStepper_SetStepsPerRev((uint32_t)(MOTOR_FULL_STEPS_PER_REV * (float)new_ms));
         send_str("OK: microstep="); send_putdec((uint32_t)v); send_line("");
         return;
     }
     if (strcmp(cmd, "dir") == 0) {
         v = strtol(arg, NULL, 10);
         if (v != 0 && v != 1) { send_line("ERR: dir must be 0/1"); return; }
-        TMC2209_SetDirection(&motor_x, (TMC2209_Dir)v);
+        if (g_pid.enabled || MotorStepper_IsRunning()) {
+            send_line("ERR: stop motion before changing dir");
+            return;
+        }
+        /* 统一走 stepper 安全改向, 避免 DIR 缓存分裂/破坏时序 */
+        MotorStepper_SetDirection((TMC2209_Dir)v);
         send_str("OK: dir="); send_putdec(motor_x.dir); send_line("");
         return;
     }
@@ -243,16 +276,23 @@ static void motor_cmd_process(char *line) {
         v = strtol(arg, NULL, 10);
         if (v <= 0) { send_line("ERR: step must be > 0"); return; }
         if (g_pid.enabled) { send_line("ERR: pid active, 'pid off' first"); return; }
-        if (!motor_x.enabled) send_line("WARN: motor disabled, send 'enable 1' to make it move");
+        if (!MotorCAN_IsMotionAllowed()) { send_line("ERR: NMT/stop/fault latch blocks motion"); return; }
+        if (!motor_x.enabled) { send_line("ERR: motor disabled, send 'enable 1' first"); return; }
         MotorStepper_MoveSteps((uint32_t)v, 500);   /* 非阻塞, 500 steps/s */
         send_str("OK: moving "); send_putdec((uint32_t)v); send_line(" steps");
         return;
     }
     if (strcmp(cmd, "pos") == 0) {
         float target = strtof(arg, NULL);
-        if (target < 0.0f || target >= 360.0f) { send_line("ERR: pos must be 0~359.9"); return; }
-        TMC2209_Enable(&motor_x);
-        MotorPID_SetTarget(&g_pid, target);
+        if (!MotorPID_IsFinite(target) || target < 0.0f || target >= 360.0f) {
+            send_line("ERR: pos must be finite 0~359.9");
+            return;
+        }
+        if (!MotorCAN_IsClosedLoopAllowed()) {
+            send_line("ERR: closed-loop gate (operational/enabled/encoder) failed");
+            return;
+        }
+        MotorPID_SetTarget(&g_pid, target);   /* 清旧前馈 */
         send_str("OK: target="); send_putdeg(g_pid.target); send_line("");
         return;
     }
@@ -264,8 +304,12 @@ static void motor_cmd_process(char *line) {
             return;
         }
         if (strcmp(arg, "on") == 0) {
-            MotorPID_SetTarget(&g_pid, g_pid.target);   /* 干净重启用, 无 kick */
-            TMC2209_Enable(&motor_x);
+            float lock_deg;
+            if (!MotorCAN_GetControlFeedback(&lock_deg)) {
+                send_line("ERR: closed-loop gate (operational/enabled/feedback) failed");
+                return;
+            }
+            MotorPID_SetTarget(&g_pid, lock_deg);   /* 新鲜反馈锁定, 不追旧目标/前馈 */
             send_line("OK: pid on");
             return;
         }
@@ -276,17 +320,23 @@ static void motor_cmd_process(char *line) {
         return;
     }
     if (strcmp(cmd, "pkp") == 0) {
-        g_pid.kp = strtof(arg, NULL);
+        float f = strtof(arg, NULL);
+        if (!MotorPID_IsFinite(f) || f < 0.0f) { send_line("ERR: kp must be finite >= 0"); return; }
+        g_pid.kp = f;
         send_str("OK: kp="); send_putfloat(g_pid.kp); send_line("");
         return;
     }
     if (strcmp(cmd, "pki") == 0) {
-        g_pid.ki = strtof(arg, NULL);
+        float f = strtof(arg, NULL);
+        if (!MotorPID_IsFinite(f) || f < 0.0f) { send_line("ERR: ki must be finite >= 0"); return; }
+        g_pid.ki = f;
         send_str("OK: ki="); send_putfloat(g_pid.ki); send_line("");
         return;
     }
     if (strcmp(cmd, "pkd") == 0) {
-        g_pid.kd = strtof(arg, NULL);
+        float f = strtof(arg, NULL);
+        if (!MotorPID_IsFinite(f) || f < 0.0f) { send_line("ERR: kd must be finite >= 0"); return; }
+        g_pid.kd = f;
         send_str("OK: kd="); send_putfloat(g_pid.kd); send_line("");
         return;
     }
@@ -345,7 +395,6 @@ int main(void)
   MX_CAN_Init();
   MX_I2C1_Init();
   MX_USART1_UART_Init();
-  MX_USART3_UART_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
 
@@ -394,6 +443,7 @@ int main(void)
 
   /* 位置闭环 PID 初始化 */
   MotorPID_Init(&g_pid);
+  MotorFeedback_Reset(&g_fb);
   g_last_ctrl = HAL_GetTick();
   g_last_report = HAL_GetTick();
 
@@ -424,6 +474,15 @@ int main(void)
     if (HAL_GetTick() - g_last_health >= 50) {
         uint8_t hs;
         g_last_health = HAL_GetTick();
+
+        /* 长恢复 (9 脉冲 + STOP) 可能阻塞 ~21ms, 单次 I2C 读超时上限 10ms.
+           禁止在运动状态执行恢复: 先停机, 再尝试恢复. */
+        if (!MT6701_IsHealthy() &&
+            (g_pid.enabled || MotorStepper_IsRunning())) {
+            MotorPID_Disable(&g_pid);
+            MotorStepper_Stop();
+        }
+
         hs = MT6701_CheckHealth();
         if (hs == 1) {
             MotorCAN_RaiseFault(MCAN_FAULT_I2C_LOCK, MCAN_FR_I2C);
@@ -442,22 +501,48 @@ int main(void)
        注意: 仅当 PID 使能时才用 vel_ref 驱动步进引擎, 否则会把手动
        MotorStepper_MoveSteps('step' 命令) 起的脉冲在 5ms 内 Stop 掉. */
     if (HAL_GetTick() - g_last_ctrl >= 5) {
-        uint32_t dt_ms = HAL_GetTick() - g_last_ctrl;
-        float fb;
-        g_last_ctrl = HAL_GetTick();
+        uint32_t now = HAL_GetTick();
+        float nominal_dt = (float)(now - g_last_ctrl) * 0.001f;
+        MT6701_Sample s;
+        MotorFeedbackResult fr;
+        uint8_t must_stop;
 
-        if (g_pid.pos_mode == MOTOR_PID_CONT) {
-            int32_t turns = 0;
-            fb = MT6701_ReadMultiTurn(&turns) + (float)turns * 360.0f;  /* 连续角 deg */
-        } else {
-            fb = MT6701_ReadDegrees();                                  /* 单圈角 deg */
+        g_last_ctrl = now;
+
+        /* 每次都读“有效样本 + 时间戳”; 不再用 ReadDegrees()==0 判失败,
+           也不在同一表达式里读取 turns 输出 (求值顺序不可靠). */
+        (void)MT6701_ReadSample(&s);
+        MotorFeedback_Process(&g_fb, &s, g_pid.pos_mode, nominal_dt, &fr);
+        MotorCAN_DiagEncoder(fr.raw_valid);
+
+        /* 坐标表示切换 (WRAP<->CONT): 只有拿到新表示下的可用样本才重基准;
+           完成前 coord_dirty 会让闭环门禁拒绝启动. */
+        if (fr.usable && g_pid.coord_dirty) {
+            MotorPID_RebasePosition(&g_pid, fr.value);
         }
 
-        /* 无效读数不喂 PID (读失败/器件缺失时 ReadDegrees 返回 0.0, 不可当有效角) */
-        if (MT6701_IsHealthy()) {
-            MotorPID_Update(&g_pid, fb, (float)dt_ms * 0.001f);
+        /* 坐标失效必须立即停; 原始样本短时失败且未达错误阈值时可保持现有输出 */
+        must_stop = (uint8_t)(fr.coordinate_bad || fr.long_gap ||
+                    (!fr.raw_valid &&
+                     MT6701_GetConsecutiveErrors() >= MT6701_ERR_THRESHOLD));
+        if (!fr.usable) {
+            if (must_stop && g_pid.enabled) {
+                MotorPID_Disable(&g_pid);
+                MotorStepper_Stop();
+            }
+        } else {
+            float dt = fr.dt;
+            if (!(dt > 0.0f) || dt > 0.5f) dt = nominal_dt;
+
+            MotorPID_Update(&g_pid, fr.value, dt);
             if (g_pid.enabled) {
-                MotorStepper_SetVelocity(g_pid.vel_ref);
+                /* PID 输出到 STEP 之前再次校验完整闭环门禁 */
+                if (MotorCAN_IsClosedLoopAllowed()) {
+                    MotorStepper_SetVelocityDeg(g_pid.vel_ref);
+                } else {
+                    MotorPID_Disable(&g_pid);
+                    MotorStepper_Stop();
+                }
             }
         }
     }
@@ -674,39 +759,6 @@ static void MX_USART1_UART_Init(void)
 }
 
 /**
-  * @brief USART3 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USART3_UART_Init(void)
-{
-
-  /* USER CODE BEGIN USART3_Init 0 */
-
-  /* USER CODE END USART3_Init 0 */
-
-  /* USER CODE BEGIN USART3_Init 1 */
-
-  /* USER CODE END USART3_Init 1 */
-  huart3.Instance = USART3;
-  huart3.Init.BaudRate = 115200;
-  huart3.Init.WordLength = UART_WORDLENGTH_8B;
-  huart3.Init.StopBits = UART_STOPBITS_1;
-  huart3.Init.Parity = UART_PARITY_NONE;
-  huart3.Init.Mode = UART_MODE_TX_RX;
-  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
-  if (HAL_UART_Init(&huart3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USART3_Init 2 */
-
-  /* USER CODE END USART3_Init 2 */
-
-}
-
-/**
   * Enable DMA controller clock
   */
 static void MX_DMA_Init(void)
@@ -716,12 +768,6 @@ static void MX_DMA_Init(void)
   __HAL_RCC_DMA1_CLK_ENABLE();
 
   /* DMA interrupt init */
-  /* DMA1_Channel2_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel2_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel2_IRQn);
-  /* DMA1_Channel3_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA1_Channel3_IRQn, 0, 0);
-  HAL_NVIC_EnableIRQ(DMA1_Channel3_IRQn);
   /* DMA1_Channel4_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA1_Channel4_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA1_Channel4_IRQn);
@@ -752,6 +798,9 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_WritePin(GPIOA, EN_Pin|DIR_Pin|STEP_Pin|MS2_Pin
                           |MS1_Pin, GPIO_PIN_RESET);
 
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOB, OUT0_Pin|OUT1_Pin, GPIO_PIN_RESET);
+
   /*Configure GPIO pins : EN_Pin DIR_Pin STEP_Pin MS2_Pin
                            MS1_Pin */
   GPIO_InitStruct.Pin = EN_Pin|DIR_Pin|STEP_Pin|MS2_Pin
@@ -761,8 +810,19 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /* USER CODE BEGIN MX_GPIO_Init_2 */
+  /*Configure GPIO pins : OUT0_Pin OUT1_Pin */
+  GPIO_InitStruct.Pin = OUT0_Pin|OUT1_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+  /* 受保护初始化修正: CubeMX 当前把 EN 初值配成低(使能). 在编码器初始化
+     重试之前就保持驱动禁止, 避免上电即使能. 后续 .ioc 建议: 将 EN 的
+     GPIO output level 设为 High (TMC2209 EN 低有效). */
+  HAL_GPIO_WritePin(EN_GPIO_Port, EN_Pin, GPIO_PIN_SET);
+  RelayControl_Init();  /* 按各路有效极性关闭输出。 */
   /* USER CODE END MX_GPIO_Init_2 */
 }
 

@@ -48,7 +48,19 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Lib/can_bus/can_bus_port.c
     Core/Lib/can_bus/motor_profile.c
     Core/Lib/can_bus/can_master.c
+    Core/Lib/can_bus/node_output.c
+    Core/Lib/can_bus/can_group.c
     Core/Lib/can_bus/can_cli.c
+    Core/Lib/motion/motion_manager.c
+    Core/Lib/motion/motion_params.c
+    Core/Lib/task/pick_config.c
+    Core/Lib/task/pick_task.c
+    Core/Lib/task/pick_magnet.c
+    Core/Lib/task/job_manager.c
+    Core/Lib/vision/vision_protocol.c
+    Core/Lib/vision/vision_link.c
+    Core/Lib/vision/vision_port.c
+    Core/Lib/task/trajectory_generator.c
     Core/Lib/uart.c
 )
 
@@ -57,6 +69,9 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     Core/Lib
     Core/Lib/can_bus
+    Core/Lib/motion
+    Core/Lib/task
+    Core/Lib/vision
 )
 
 # Add project symbols (macros)

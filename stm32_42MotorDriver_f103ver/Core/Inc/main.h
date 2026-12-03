@@ -67,6 +67,10 @@ void Error_Handler(void);
 #define MS2_GPIO_Port GPIOA
 #define MS1_Pin GPIO_PIN_7
 #define MS1_GPIO_Port GPIOA
+#define OUT0_Pin GPIO_PIN_10
+#define OUT0_GPIO_Port GPIOB
+#define OUT1_Pin GPIO_PIN_11
+#define OUT1_GPIO_Port GPIOB
 
 /* USER CODE BEGIN Private defines */
 

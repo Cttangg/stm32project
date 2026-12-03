@@ -16,7 +16,7 @@
  *   0xC       0x600+ID      主→从       SDO 请求
  *   0xE       0x700+ID      从→主       心跳
  *
- * 字节序: 小端. 角度单位统一 0.001° (mdeg), 速度单位 1 步/s.
+ * 字节序: 小端。角度单位 0.001°；MOVE/SPEED 运行协议见 docs/CAN_v1.5_Runtime.md。
  * 详见 docs/CAN_Protocol.md
  ******************************************************************************
  */
@@ -26,6 +26,7 @@
 #include <stdint.h>
 #include "tmc2209.h"
 #include "motor_pid.h"
+#include "motor_profile.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,7 +36,7 @@ extern "C" {
 /*  节点 ID (编译期默认; 运行时可经 SDO 0x2000 修改, 复位失效)                 */
 /* ========================================================================= */
 #ifndef MOTOR_CAN_NODE_ID
-#define MOTOR_CAN_NODE_ID   3
+#define MOTOR_CAN_NODE_ID   5
 #endif
 
 /* ========================================================================= */
@@ -64,6 +65,9 @@ extern "C" {
 #define MCAN_FUNC_RSDO    0xCu
 #define MCAN_FUNC_HB      0xEu
 
+/* v1.4: 同步应答 SYNC_ACK = 0x380 + ID (功能码 7) */
+#define MCAN_FUNC_SYNCACK 0x07u
+
 #define MCAN_COB_NMT     0x000u
 #define MCAN_COB_SYNC    0x080u
 
@@ -75,6 +79,9 @@ extern "C" {
 #define MCAN_NMT_PREOP       0x80u
 #define MCAN_NMT_RESET_NODE  0x81u
 #define MCAN_NMT_RESET_COMM  0x82u
+#define MCAN_NMT_INIT        0x83u   /* 自定义会话初始化，DLC=8，详见协议文档 */
+#define MCAN_INIT_TIMEOUT_MS 2000u
+#define MCAN_INIT_STABLE_MS  100u
 
 /* 节点状态 (心跳字节值, 与 CANopen 对齐) */
 #define MCAN_STATE_BOOTUP       0x00u
@@ -86,15 +93,49 @@ extern "C" {
 /*  RPDO1 控制字                                                              */
 /* ========================================================================= */
 #define MCAN_CMD_NOP        0x00u
-#define MCAN_CMD_SET_ANGLE  0x01u   /* int32 = 0.001° (0~359999) */
-#define MCAN_CMD_SET_VEL    0x02u   /* int32 = 1 步/s (带符号)   */
+#define MCAN_CMD_SET_ANGLE  0x01u   /* int32 = 0.001° (0~359999 / 连续可多圈) */
+#define MCAN_CMD_SET_VEL    0x02u   /* int32 = 0.001 °/s (带符号, 开环)      */
 #define MCAN_CMD_ENABLE     0x03u   /* 使能 + 锁定当前角          */
 #define MCAN_CMD_DISABLE    0x04u   /* 停止 + 失能                */
+#define MCAN_CMD_MOVE       0x05u   /* v1.5: 自动使能并运行到位, SEQ 幂等 */
+#define MCAN_CMD_SPEED      0x06u   /* v1.5: 同一 SEQ 中途更新最大速度, 0.001 °/s */
 
-#define MCAN_FLAG_FORCE_EN  0x01u   /* RPDO1 Byte7 bit0 */
+#define MCAN_FLAG_FORCE_EN  0x01u   /* RPDO1 Byte7 bit0; 保留字段, 不再绕过启动门禁 */
+#define MCAN_FLAG_STAGE_SYNC 0x02u  /* RPDO1 Byte7 bit1: 只预装载, 等 SYNC/COMMIT */
 
-/* RPDO2 控制字 */
-#define MCAN_RPDO2_POS_FF   0x01u   /* 位置 + 速度前馈 */
+/* RPDO2 控制字: 位置 + 速度前馈 (ff 单位 0.1 °/s) */
+#define MCAN_RPDO2_POS_FF   0x01u
+#define MCAN_RPDO2_FF_SCALE 0.1f
+
+/* ========================================================================= */
+/*  v1.4 组同步                                                               */
+/* ========================================================================= */
+/* SYNC (0x080) DLC>=4 时的 action */
+#define MCAN_SYNC_FEED           0x00u   /* v1.5: group=0 广播保活, 不启动/恢复运动 */
+#define MCAN_SYNC_COMMIT         0x01u   /* 提交 group_id+seq 对应的预装载目标 */
+#define MCAN_SYNC_ABORT_PENDING  0x02u   /* 取消指定序号的待执行目标 */
+#define MCAN_SYNC_GROUP_STOP     0x03u   /* 组级停止 */
+
+/* SYNC_ACK status */
+#define MCAN_ACK_REJECTED   0u
+#define MCAN_ACK_READY      1u   /* 已缓存待执行目标 */
+#define MCAN_ACK_COMMITTED  2u
+#define MCAN_ACK_RUNNING    3u
+#define MCAN_ACK_STOPPED    4u
+#define MCAN_ACK_FAULT      5u
+#define MCAN_ACK_DONE       6u   /* v1.5: 当前 SEQ 已到位 */
+#define MCAN_ACK_INIT_READY 7u   /* DLC=8，尾部回显u32会话号 */
+#define MCAN_ACK_INIT_REJECTED 8u
+#define MCAN_ACK_INIT_BUSY  9u
+
+/* 同步能力位 (OD 0x2111) */
+#define MCAN_SYNCCAP_GROUP_PTP      0x01u
+#define MCAN_SYNCCAP_GROUP_TRACKING 0x02u
+#define MCAN_SYNCCAP_SESSION_INIT   0x04u
+
+/* 命令模式 (OD 0x210C) */
+#define MCAN_CMDMODE_PTP      0u   /* 点到点: 目标锁存, 不做控制帧超时 */
+#define MCAN_CMDMODE_TRACKING 1u   /* 周期跟踪: 需周期 RPDO/SYNC */
 
 /* ========================================================================= */
 /*  TPDO1 状态字                                                              */
@@ -107,7 +148,9 @@ extern "C" {
 #define MCAN_ST_CAN_ONLINE   (1u << 5)
 #define MCAN_ST_TARGET_SET   (1u << 6)
 #define MCAN_ST_BUSOFF       (1u << 7)
-/* bit 8..11 = PID 状态机 (0=DISABLED 1=MOVING 2=APPROACHING 3=HOLDING) */
+/* bit 8..11 = PID 状态机 (0=DISABLED 1=MOVING 2=APPROACHING 3=SETTLING 4=HOLDING) */
+#define MCAN_ST_SYNC_ARMED   (1u << 12)  /* v1.4: 已预装载, 等待 COMMIT */
+#define MCAN_ST_GROUP_FAULT  (1u << 13)  /* v1.4: 组停止/组故障锁存 */
 
 /* ========================================================================= */
 /*  SDO 命令字                                                                */
@@ -139,6 +182,10 @@ extern "C" {
 #define MCAN_OD_DEADBAND_OUT  0x2008u
 #define MCAN_OD_D_ALPHA       0x2009u
 #define MCAN_OD_STICTION      0x200Au
+#define MCAN_OD_SETTLE_TIME   0x200Bu   /* f32 RW s */
+#define MCAN_OD_VEL_MEAS_CLAMP 0x200Cu  /* f32 RW deg/s */
+#define MCAN_OD_COMP_MAX_ERR  0x200Du   /* f32 RW deg */
+#define MCAN_OD_HOLD_VEL_THRESH 0x200Eu /* f32 RW deg/s */
 #define MCAN_OD_TARGET_ANGLE  0x2100u
 #define MCAN_OD_CURRENT_ANGLE 0x2101u
 #define MCAN_OD_CURRENT_VEL   0x2102u
@@ -146,14 +193,28 @@ extern "C" {
 #define MCAN_OD_STEP_COUNT    0x2104u
 #define MCAN_OD_POS_MODE      0x2105u   /* u8  RW 0=单圈 1=连续 */
 #define MCAN_OD_CONT_ANGLE    0x2106u   /* i32 RO 连续角 0.001° (mode=1) */
+#define MCAN_OD_PROFILE       0x2107u   /* u8  RW 0=云台 1=龙门 (停机切换) */
+#define MCAN_OD_SOFT_MIN      0x2108u   /* i32 RW 软下限 0.001° */
+#define MCAN_OD_SOFT_MAX      0x2109u   /* i32 RW 软上限 0.001° */
+#define MCAN_OD_SOFT_EN       0x210Au   /* u8  RW 软限位使能 */
+#define MCAN_OD_MULTITURN_RESET 0x210Bu /* u8  W  写1: 显式重建多圈零点/清除坐标失效 */
+#define MCAN_OD_CMD_MODE      0x210Cu   /* u8  RW 0=PTP 1=TRACKING */
+#define MCAN_OD_GROUP_ID      0x2110u   /* u8  RW 组 ID (0=未分组) */
+#define MCAN_OD_SYNC_CAP      0x2111u   /* u8  RO 同步能力位 */
+#define MCAN_OD_INIT_SESSION  0x2114u   /* u32 RO 最后成功INIT会话号，0=尚未初始化 */
+#define MCAN_OD_GROUP_SYNC_TO 0x2112u   /* u16 RW 预装载超时 ms */
+#define MCAN_OD_GROUP_REF_TO  0x2113u   /* u16 RW 组跟踪参考超时 ms (0=用0x2303) */
 #define MCAN_OD_STATUS_WORD   0x2200u
 #define MCAN_OD_FAULT_CODE    0x2201u
 #define MCAN_OD_FAULT_REG     0x2202u
 #define MCAN_OD_HB_PERIOD     0x2300u
+#define MCAN_OD_DIAG          0x2203u   /* u32 RO, sub: 见 motor_can.c */
 #define MCAN_OD_TPDO1_PERIOD  0x2301u
 #define MCAN_OD_TPDO2_PERIOD  0x2302u
-#define MCAN_OD_RX_WATCHDOG   0x2303u
+#define MCAN_OD_RX_WATCHDOG   0x2303u   /* u16 控制帧新鲜度超时 (ms, 0=关) */
 #define MCAN_OD_TPDO1_MODE    0x2304u
+#define MCAN_OD_OUTPUT        0x2400u   /* sub1=OUT0, sub2=OUT1; u8 RW */
+#define MCAN_OD_LINK_TIMEOUT  0x2305u   /* u16 任意主机帧超时 (ms, 0=关) */
 
 /* ========================================================================= */
 /*  故障码 / 故障寄存器位                                                     */
@@ -182,6 +243,7 @@ extern "C" {
 #define MCAN_ABORT_READ_ONLY     0x06010002u
 #define MCAN_ABORT_RANGE         0x06090030u
 #define MCAN_ABORT_TYPE          0x06070010u
+#define MCAN_ABORT_STATE         0x08000022u   /* 当前状态/反馈不允许该操作 */
 
 /* ========================================================================= */
 /*  信息                                                                      */
@@ -229,6 +291,49 @@ void MotorCAN_SendEmcy(void);
 
 /** @brief 立即发一帧 TPDO1 (自检/调试用, 验证发送通路) */
 void MotorCAN_SendTpdo1Now(void);
+void MotorCAN_DiagEncoder(uint8_t ok);
+
+/**
+ * @brief 切换应用 profile (0=云台 1=龙门): 先停机, 再设细分/换算/PID 参数
+ * @note  RAM 生效, 复位恢复 MOTOR_APP_PROFILE
+ */
+void MotorCAN_SetProfile(uint8_t profile);
+
+/** @brief 当前 profile */
+uint8_t MotorCAN_GetProfile(void);
+
+/** @brief 组 ID (0=未分组) */
+uint8_t MotorCAN_GetGroupId(void);
+
+/** @brief 设置组 ID (0=未分组; RAM) */
+void MotorCAN_SetGroupId(uint8_t group_id);
+
+/** @brief 组状态: bit0=已预装载(ARMED), bit1=组故障锁存 */
+uint8_t MotorCAN_GetGroupStatus(void);
+
+#ifdef MOTOR_CAN_TEST
+/** @brief 仅 host 测试: 预置组序号基线, 用于验证 16bit 回绕 */
+void MotorCAN_TestSetCommitSeq(uint16_t seq, uint8_t have_commit);
+#endif
+
+/**
+ * @brief 开环运动门禁: OPERATIONAL 且无组/本地故障锁存
+ * @note  不要求编码器健康; 用于 SET_VEL / 手动 step.
+ */
+uint8_t MotorCAN_IsMotionAllowed(void);
+
+/**
+ * @brief 闭环运动门禁: 开环门禁 + 驱动已使能 + 新鲜有效样本 + 坐标可信
+ * @note  SDO 目标/位置 RPDO/组 COMMIT 必须通过此门禁.
+ */
+uint8_t MotorCAN_IsClosedLoopAllowed(void);
+
+/**
+ * @brief 取当前可用于闭环锁定的反馈角 (按 WRAP/CONT 表示)
+ * @retval 1=成功; 0=无新鲜有效样本/坐标失效
+ * @note  禁止用旧的 MotorPID.current 直接锁定位置.
+ */
+uint8_t MotorCAN_GetControlFeedback(float *angle_deg);
 
 #ifdef __cplusplus
 }

@@ -7,7 +7,7 @@
  *   - Linux tty 式抽象: 应用只调 UART_Init/Open/Send/Read/Task/RegisterFrame
  *   - 非阻塞收发: TX 环形缓冲 + DMA 链式; RX DMA CIRCULAR + IDLE → 软件环形
  *   - 帧协议可插拔: get_length / check / callback, 多协议链表共存
- *   - 多串口: 端口表预留 UART1~UART6, 本工程注册 USART1
+ *   - 多串口: 端口表预留 UART1~UART6, 本工程注册 USART1/USART2
  *   - 零 malloc / ISR 安全 / 裸机 RTOS 双栖 / 统一错误码 + 统计
  *
  * 硬件: STM32F407VET6, 底层 DMA 由 CubeMX 配置 (RX CIRCULAR, TX NORMAL).
@@ -57,8 +57,10 @@ typedef void     (*UART_FrameCallback)(UART_Port port, uint8_t *data, uint16_t l
 typedef struct UART_Frame {
     /* ── 用户配置 ── */
     uint8_t            header[4];
-    uint8_t            header_len;
-    uint16_t           max_len;
+    uint8_t            header_len;      /* 0=逐字节回调; 1..4=帧头长度 */
+    uint16_t           max_len;         /* 整帧最大长度, 不得超过 UART_FRAME_BUF(128) */
+    uint8_t            length_offset;   /* get_length 读取的长度字段偏移 (相对帧首) */
+    uint8_t            length_size;     /* 长度字段字节数 1..4; 使用 get_length 时必须非 0 */
     UART_FrameGetLength get_length;
     UART_FrameCheck     check;
     UART_FrameCallback  callback;
@@ -77,11 +79,26 @@ typedef struct UART_Frame {
 /* ========================================================================= */
 typedef struct {
     uint32_t rx_bytes;
-    uint32_t tx_bytes;
+    uint32_t tx_bytes;          /* 已由 HAL 接受并提交到 DMA 的字节 */
+    uint32_t tx_bytes_queued;   /* UART_Send 实际写入 TX 环形的字节 */
+    uint32_t tx_bytes_done;     /* TxCplt 确认完成的字节 */
     uint32_t rx_overflow;
     uint32_t tx_overflow;
     uint32_t uart_errors;
+    uint32_t rx_errors;         /* PE/NE/FE/ORE */
+    uint32_t rx_dma_errors;
     uint32_t rx_events;
+    uint32_t rx_event_dup;      /* 同一位置重复/空增量 RxEvent */
+    uint32_t rx_wrap_events;    /* 记录到回绕搬运的次数 */
+    uint32_t rx_rearm_req;      /* ErrorCallback 请求主循环重启接收 */
+    uint32_t rx_rearm_ok;       /* 主循环成功重启接收 */
+    uint32_t rx_rearm_fail;     /* 主循环重启失败次数 */
+    uint32_t rx_error_running;  /* 错误发生时 RX DMA 仍在运行, 未重启 */
+    uint32_t tx_kick_retry;     /* HAL_BUSY/ERROR 后保留数据重试次数 */
+    uint32_t tx_error_blocks;   /* DMA 错误时已提交但可能只发出一部分的块数 */
+    uint32_t tx_bytes_error;    /* 上述块计入丢弃的字节 (可能已部分上线) */
+    uint32_t tx_recover;        /* TX DMA 错误后成功恢复软件状态次数 */
+    uint32_t rx_rearm_abort;    /* 恢复前成功停/复位旧 RX DMA 的次数 */
 } UART_Stats;
 
 /* ========================================================================= */

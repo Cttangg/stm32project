@@ -23,7 +23,14 @@
 /* USER CODE BEGIN Includes */
 #include "can_bus_config.h"
 #include "can_master.h"
+#include "can_group.h"
 #include "can_cli.h"
+#include "motion_manager.h"
+#include "pick_task.h"
+#include "vision_port.h"
+#include "vision_link.h"
+#include "trajectory_generator.h"
+#include "job_manager.h"
 #include "uart.h"
 /* USER CODE END Includes */
 
@@ -46,8 +53,11 @@
 CAN_HandleTypeDef hcan1;
 
 UART_HandleTypeDef huart1;
+UART_HandleTypeDef huart2;
 DMA_HandleTypeDef hdma_usart1_rx;
 DMA_HandleTypeDef hdma_usart1_tx;
+DMA_HandleTypeDef hdma_usart2_rx;
+DMA_HandleTypeDef hdma_usart2_tx;
 
 /* USER CODE BEGIN PV */
 
@@ -55,17 +65,20 @@ DMA_HandleTypeDef hdma_usart1_tx;
 /*  CAN 主站: 节点表 + 回调                                                   */
 /* ========================================================================= */
 static CanMaster g_can;
+static CanGroup  g_group;
 
 static const CanNodeConfig g_can_nodes[] = {
-    /* id, name,  hb_ms, fb_ms, ctrl_ms, hb_to, fb_to, want_cont */
-    {  1,  "M1",  1000,   10,     10,      0,     0,     1 },
-    {  2,  "M2",  1000,   10,     10,      0,     0,     1 },
-    {  3,  "M3",  1000,   10,     10,      0,     0,     1 },
+    /* id, name, hb_ms, fb_ms, ctrl_ms, hb_to, fb_to, want_cont, want_profile(0xFF=不设), keepalive */
+    {  1,  "M1",  1000,   10,     10,      0,     0,     1,        1,         1 },
+    {  2,  "M2",  1000,   10,     10,      0,     0,     1,        1,         1 },
+    {  3,  "M3",  1000,   10,     10,      0,     0,     1,        1,         1 },
+    {  4,  "M4",  1000,   10,     10,      0,     0,     1,        1,         1 },  /* 龙门 */
+    {  5,  "R",   1000,   10,     10,      0,     0,     1,        0,         1 },
     /* 需要更多节点时在此追加, 并把 CAN_MASTER_MAX_NODES 调大 */
 };
 
-/* 接收过滤的功能码块 (ID[10:7]): EMCY/SYNC(1) TPDO1(3) TPDO2(5) TSDO(B) HB(E) */
-static const uint8_t g_can_func_blocks[] = { 0x1u, 0x3u, 0x5u, 0xBu, 0xEu };
+/* 接收过滤的功能码块 (ID[10:7]): EMCY/SYNC(1) TPDO1(3) TPDO2(5) SYNC_ACK(7) TSDO(B) HB(E) */
+static const uint8_t g_can_func_blocks[] = { 0x1u, 0x3u, 0x5u, 0x7u, 0xBu, 0xEu };
 
 static void can_on_state(void *ctx, CanNode *n, CanNodeState old_s, CanNodeState now)
 {
@@ -84,10 +97,18 @@ static void can_on_emcy(void *ctx, CanNode *n, uint16_t code, uint16_t reg)
     (void)ctx; (void)n; (void)code; (void)reg;
 }
 
+static void can_on_sync_ack(void *ctx, CanNode *n, uint8_t group, uint16_t seq,
+                            uint8_t status)
+{
+    (void)ctx;
+    CanGroup_OnSyncAck(&g_group, n, group, seq, status);
+}
+
 static const CanMasterCallbacks g_can_cb = {
     can_on_state,
     can_on_tpdo1,
     can_on_emcy,
+    can_on_sync_ack,
 };
 
 /* ========================================================================= */
@@ -106,6 +127,7 @@ static void MX_GPIO_Init(void);
 static void MX_DMA_Init(void);
 static void MX_CAN1_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -147,6 +169,7 @@ int main(void)
   MX_DMA_Init();
   MX_CAN1_Init();
   MX_USART1_UART_Init();
+  MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
 
   /* CAN 主站管理机制: 500kbps + 功能码过滤 + 节点表 (MX_CAN1_Init 已完成 GPIO/时钟) */
@@ -166,10 +189,24 @@ int main(void)
       }
   }
 
+  /* INIT在任何用户运动之前启动；探测/应答/反馈确认均非阻塞。 */
+  if (CanMaster_RequestInit(&g_can, HAL_GetTick()) != 0) Error_Handler();
+
+  /* v1.4 组同步: 默认组 1, 成员由 CLI `group init` 配置 */
+  (void)CanGroup_Init(&g_group, &g_can, 1, 0, 0);
+
+  /* XYZ 统一运动管理器: X=1+2 组, Y=3, Z=4 */
+  if (Motion_Init(&g_can, &g_group) != 0) Error_Handler();
+  Pick_Init(&g_can, &g_group);
+  Trajectory_Init(&g_can);
+  Job_Init(&g_can);
+
   /* 串口命令行 (USART1, DMA 环形收 + 链式发) */
   UART_Init();
   if (UART_Open(UART_P1) != UART_OK) Error_Handler();
-  CanCli_Init(&g_can);
+  if (UART_Open(UART_P2) != UART_OK) Error_Handler();
+  if (VisionPort_Init() != UART_OK) Error_Handler();
+  CanCli_Init(&g_can, &g_group);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -179,8 +216,23 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    UART_Task();          /* 收字符 → 帧回调 (CLI 组行/解析) */
+    UART_Task();          /* 收字符 → 帧回调 (CLI 组行/解析/提交请求) */
     CanMaster_Task(&g_can, HAL_GetTick());
+    {
+      uint32_t now = HAL_GetTick();   /* 覆盖本次 CAN 批次已处理帧时间 */
+      CanGroup_Task(&g_group, now);
+      Motion_Task(now);   /* 自动配置/使能/提交/完成判断/仲裁 */
+      Pick_Task(now);   /* 非阻塞取放步骤表；不会上电自动启动 */
+      Vision_Task(now);
+      {
+          VisionResult result;
+          /* preview结果只缓存，不会被此执行入口消费。 */
+          if (!Job_IsActive() && Vision_TakeResult(&result) && result.status == 0u)
+              (void)Trajectory_Start(&result, now);
+      }
+      Trajectory_Task(now);
+      Job_Task(now);
+    }
 
 #if CAN_APP_DEMO
     if (!g_can_demo_done) {
@@ -256,7 +308,7 @@ static void MX_CAN1_Init(void)
 
   /* USER CODE END CAN1_Init 1 */
   hcan1.Instance = CAN1;
-  hcan1.Init.Prescaler = 6;                      /* 42MHz/6/14TQ = 500kbps (由 CanPort_Init 覆盖) */
+  hcan1.Init.Prescaler = 6;
   hcan1.Init.Mode = CAN_MODE_NORMAL;
   hcan1.Init.SyncJumpWidth = CAN_SJW_1TQ;
   hcan1.Init.TimeSeg1 = CAN_BS1_11TQ;
@@ -311,6 +363,39 @@ static void MX_USART1_UART_Init(void)
 }
 
 /**
+  * @brief USART2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART2_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART2_Init 0 */
+
+  /* USER CODE END USART2_Init 0 */
+
+  /* USER CODE BEGIN USART2_Init 1 */
+
+  /* USER CODE END USART2_Init 1 */
+  huart2.Instance = USART2;
+  huart2.Init.BaudRate = 115200;
+  huart2.Init.WordLength = UART_WORDLENGTH_8B;
+  huart2.Init.StopBits = UART_STOPBITS_1;
+  huart2.Init.Parity = UART_PARITY_NONE;
+  huart2.Init.Mode = UART_MODE_TX_RX;
+  huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+  if (HAL_UART_Init(&huart2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART2_Init 2 */
+
+  /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
   * Enable DMA controller clock
   */
 static void MX_DMA_Init(void)
@@ -318,8 +403,15 @@ static void MX_DMA_Init(void)
 
   /* DMA controller clock enable */
   __HAL_RCC_DMA2_CLK_ENABLE();
+  __HAL_RCC_DMA1_CLK_ENABLE();
 
   /* DMA interrupt init */
+  /* DMA1_Stream5_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream5_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream5_IRQn);
+  /* DMA1_Stream6_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
   /* DMA2_Stream2_IRQn interrupt configuration */
   HAL_NVIC_SetPriority(DMA2_Stream2_IRQn, 0, 0);
   HAL_NVIC_EnableIRQ(DMA2_Stream2_IRQn);

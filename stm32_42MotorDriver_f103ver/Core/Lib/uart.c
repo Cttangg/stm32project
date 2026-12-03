@@ -14,7 +14,6 @@
 #include <string.h>
 
 extern UART_HandleTypeDef huart1;
-extern UART_HandleTypeDef huart3;
 
 /* ========================================================================= */
 /*  常量                                                                      */
@@ -188,9 +187,8 @@ void UART_Init(void) {
         rb_init(&u->rx_rb, u->rx_rb_buf, UART_RX_RING_SIZE);
         rb_init(&u->tx_rb, u->tx_rb_buf, UART_TX_RING_SIZE);
     }
-    /* 端口注册: USART1(调试) + USART3 */
+    /* 仅注册 USART1；PB10/PB11 已作为独立 GPIO 输出。 */
     g_uart[UART_P1].huart = &huart1;
-    g_uart[UART_P3].huart = &huart3;
 }
 
 UART_Status UART_Open(UART_Port port) {

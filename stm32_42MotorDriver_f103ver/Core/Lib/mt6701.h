@@ -27,13 +27,15 @@ extern "C" {
 /* ========================================================================= */
 /*  寄存器映射                                                                */
 /* ========================================================================= */
-#define MT6701_REG_CTRL       0x01    /* 控制寄存器 */
-#define MT6701_REG_STATUS     0x02    /* 状态寄存器 */
+/*
+ * 仅保留有官方手册依据、且本驱动实际使用的角度寄存器。
+ * 注意: 旧版本曾使用 0x01/0x02/0x05/0x06/0x0F 作为 CTRL/STATUS/ZERO/WHOAMI,
+ * 但 MT6701 官方 I2C 手册中零位/迟滞位于 0x32/0x33/0x34, 且并非上述布局。
+ * 本驱动不再猜测这些寄存器; 相关 API 明确返回“不支持”(见下).
+ * 角度双字节连续读取能力仍需按具体芯片版本/时序做硬件核实.
+ */
 #define MT6701_REG_ANGLE_MSB  0x03    /* 角度高字节 (13:6) */
 #define MT6701_REG_ANGLE_LSB  0x04    /* 角度低字节 (5:0) */
-#define MT6701_REG_ZERO_MSB   0x05    /* 零位补偿高字节 */
-#define MT6701_REG_ZERO_LSB   0x06    /* 零位补偿低字节 */
-#define MT6701_REG_WHOAMI     0x0F    /* 芯片 ID (部分版本返回 0x00, 勿用作校验) */
 
 /* ========================================================================= */
 /*  分辨率常量                                                                */
@@ -42,12 +44,21 @@ extern "C" {
 #define MT6701_LSB_DEG        0.02197265625f /* 每 LSB 角度 */
 
 /* ========================================================================= */
-/*  控制寄存器位定义                                                           */
+/*  样本 (反馈有效性 / 时间戳 / 多圈可信度)                                    */
 /* ========================================================================= */
-#define MT6701_CTRL_FILTER_MASK  0x0C   /* 滤波级别 [3:2] */
-#define MT6701_CTRL_FILTER_LOW   0x00   /* 低滤波, 响应 0.5ms */
-#define MT6701_CTRL_FILTER_MED   0x04   /* 中滤波, 响应 2ms */
-#define MT6701_CTRL_FILTER_HIGH  0x08   /* 高滤波, 响应 8ms */
+/** 两次有效样本间隔超过该值时, 期间可能已丢失整圈, 多圈坐标不可信 */
+#define MT6701_TURN_GAP_MS    100u
+
+typedef struct {
+    uint8_t  valid;          /* 1=本次 I2C 读取成功且角度可用 */
+    uint8_t  initialized;    /* 1=器件曾初始化成功 */
+    uint8_t  turns_trusted;  /* 1=本次多圈计数基于相邻有效样本, 可作连续角 */
+    uint32_t tick_ms;        /* 本次采样时刻 (HAL_GetTick) */
+    uint16_t raw;            /* 14-bit 原始角 (valid=0 时为上次有效值或 0) */
+    float    angle_deg;      /* 圈内角 0~360 (valid=0 时保留上次有效值) */
+    int32_t  turns;          /* 累计整圈 (有效样本才更新) */
+    float    continuous_deg; /* turns*360 + angle_deg */
+} MT6701_Sample;
 
 /* ========================================================================= */
 /*  API                                                                       */
@@ -79,40 +90,67 @@ float MT6701_ReadDegrees(void);
 float MT6701_ReadRadians(void);
 
 /**
- * @brief  读取累积圈数和圈内角度 (多圈跟踪)
+ * @brief  读取一个带有效性的反馈样本 (推荐给闭环使用)
+ * @param  out 输出样本; 读失败/未初始化时 valid=0, 且不更新多圈状态
+ * @retval 1=valid, 0=无效
+ * @note   turns_trusted=0 表示多圈坐标不可信 (长间隔后锁存, 直到显式
+ *         MT6701_ReestablishTurns() / MT6701_ResetTurns() 重建参考).
+ *         连续角此时不得用于跨圈闭环; 调用方应停机并等待显式重建/新目标.
+ */
+uint8_t MT6701_ReadSample(MT6701_Sample *out);
+
+/**
+ * @brief  读取累积圈数和圈内角度 (兼容旧 API)
  * @param  turns  输出: 累计整圈数 (带符号)
- * @return 圈内角度 (0~360°)
- * @note   I2C 读失败时不更新圈数 (无效读数保护)
+ * @return 圈内角度 (0~360°); 无效样本返回 0
+ * @note   闭环请改用 MT6701_ReadSample(), 以区分“真实 0°”与读失败.
  */
 float MT6701_ReadMultiTurn(int32_t *turns);
 
 /** @brief 当前累计圈数 (带符号, 多圈跟踪状态) */
 int32_t MT6701_GetTurns(void);
 
-/** @brief 把当前圈数清零 (以当前点重新作为 0 圈参考) */
+/** @brief 最后一次有效样本的连续角 (turns*360 + 圈内角) */
+float MT6701_GetContinuousDegrees(void);
+
+/** @brief 复制最后一次样本 (不触发 I2C) */
+uint8_t MT6701_GetLastSample(MT6701_Sample *out);
+
+/**
+ * @brief 显式重建多圈坐标 (清除“坐标失效”锁存)
+ * @param turns 以当前圈内角为基准的累计圈数 (通常为 0)
+ * @retval 0=成功 (下一有效样本重新建立参考)
+ * @note  只有本函数/ResetTurns 能解除长间隔造成的 turns_trusted=0 锁存;
+ *        正常样本不会自动恢复可信. 重建后闭环仍需上层显式下发新目标.
+ */
+int  MT6701_ReestablishTurns(int32_t turns);
+
+/** @brief 把当前圈数清零并清除坐标失效锁存 (等价 ReestablishTurns(0)) */
 void MT6701_ResetTurns(void);
 
 /**
- * @brief  检查磁铁是否正常
- * @retval 1 = 正常, 0 = 太远/太近/缺失
+ * @brief  磁铁状态 (当前版本不支持)
+ * @retval 恒为 0
+ * @note   旧实现读取无手册依据的 0x02, 已停用; 调用方不应依赖本接口.
  */
 uint8_t MT6701_IsMagnetOK(void);
 
 /**
- * @brief  检查数据是否更新 (自上次读取后)
- * @retval 1 = 有新数据, 0 = 无更新
+ * @brief  数据更新标志 (当前版本不支持)
+ * @retval 恒为 0
+ * @note   旧实现读取无手册依据的 0x02, 已停用.
  */
 uint8_t MT6701_IsDataUpdated(void);
 
 /**
- * @brief  设置零位 (将当前角度作为 0°)
- * @retval 0 = 成功
+ * @brief  设置零位 (当前版本不支持)
+ * @retval -3 = 不支持 (未获得官方 0x32/0x33 写入时序/位域核实, 不盲写)
  */
 int MT6701_SetZeroPosition(void);
 
 /**
- * @brief  设置滤波级别
- * @param  level: MT6701_CTRL_FILTER_LOW / MED / HIGH
+ * @brief  设置滤波 (当前版本不支持, 空操作)
+ * @note   0x01/CTRL 无官方手册依据, 已停用; 滤波请在 CubeMX/外部配置.
  */
 void MT6701_SetFilter(uint8_t level);
 

@@ -36,10 +36,25 @@ extern "C" {
 void MotorStepper_Init(TMC2209_HandleTypeDef *motor, TIM_HandleTypeDef *htim);
 
 /**
- * @brief 设置 STEP 速度并启动/更新 (非阻塞)
+ * @brief 设置当前每圈步数 (由细分决定: 200 × microstep)
+ *        切换细分后调用, 换算层据此把 deg/s 转 steps/s
+ */
+void MotorStepper_SetStepsPerRev(uint32_t steps_per_rev);
+
+/** @brief 查询当前每圈步数 */
+uint32_t MotorStepper_GetStepsPerRev(void);
+
+/**
+ * @brief 设置 STEP 速度 (物理单位, 非阻塞)
+ * @param deg_per_sec 正=角度增大, 负=角度减小, 0=停止
+ *                    内部按 steps_per_rev 换算为 steps/s
+ */
+void MotorStepper_SetVelocityDeg(float deg_per_sec);
+
+/**
+ * @brief 设置 STEP 速度 (步频单位, 非阻塞; 开环命令用)
  * @param steps_per_sec 正=角度增大, 负=角度减小, 0=停止
- *                       (DIR 极性由 MOTOR_DIR_INVERT 决定, 见文件顶部)
- *                     速度改变/方向切换内部处理, 不阻塞
+ * @note  连续速度会清除任何残留的有限步数目标; 方向以硬件 DIR 实际状态为准.
  */
 void MotorStepper_SetVelocity(float steps_per_sec);
 
@@ -47,12 +62,21 @@ void MotorStepper_SetVelocity(float steps_per_sec);
  * @brief 手动走 N 步 (非阻塞, 用当前 DIR 方向)
  * @param steps 步数
  * @param rate  步率 (steps/s)
- *              到目标步数后 ISR 自动停表
+ *              到目标步数后 ISR 先补完低电平边沿再停表
  */
 void MotorStepper_MoveSteps(uint32_t steps, float rate);
 
-/** @brief 停止 STEP (定时器禁用, STEP 引脚拉低) */
+/**
+ * @brief 安全改方向: 停表/STEP 拉低/清目标后再写 DIR
+ * @note  运动过程中禁止直接调用 TMC2209_SetDirection(), 否则会破坏脉冲时序.
+ */
+void MotorStepper_SetDirection(TMC2209_Dir dir);
+
+/** @brief 停止 STEP (定时器禁用, STEP 引脚拉低, 清有限目标) */
 void MotorStepper_Stop(void);
+
+/** @brief 1=定时器正在输出脉冲 */
+uint8_t MotorStepper_IsRunning(void);
 
 /** @brief 累计步数 (ISR 递增) */
 uint32_t MotorStepper_GetSteps(void);

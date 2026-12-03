@@ -24,8 +24,8 @@ void Motor_DecodeTpdo2(const CanFrame *f, MotorTpdo2 *out)
     if (f->dlc < 8u) return;
     out->fault_code     = can_get_u16(&f->data[0]);
     out->pid_err_01deg  = can_get_i16(&f->data[2]);
-    out->vel_cmd        = can_get_i16(&f->data[4]);
-    out->vel_ref        = can_get_i16(&f->data[6]);
+    out->vel_cmd_01dps  = can_get_i16(&f->data[4]);   /* ×0.1 = °/s */
+    out->vel_ref_01dps  = can_get_i16(&f->data[6]);   /* ×0.1 = °/s */
 }
 
 void Motor_DecodeEmcy(const CanFrame *f, MotorEmcy *out)
@@ -50,13 +50,33 @@ void Motor_EncodeRpdo1(uint8_t out[8], uint8_t cmd, int32_t param_mdeg,
     out[7] = flags;
 }
 
-void Motor_EncodeRpdo2(uint8_t out[8], int32_t target_mdeg, int16_t ff_steps,
+void Motor_EncodeRpdo2(uint8_t out[8], int32_t target_mdeg, int16_t ff_01dps,
                        uint16_t seq)
 {
     if (out == 0) return;
     memset(out, 0, 8);
     out[0] = MOTOR_RPDO2_POS_FF;
     can_put_i32(&out[1], target_mdeg);
-    can_put_i16(&out[5], ff_steps);
+    can_put_i16(&out[5], ff_01dps);   /* v1.3: 0.1 °/s */
     (void)seq;   /* RPDO2 无 SEQ 字段 */
+}
+
+/* v1.4: 解析 SYNC_ACK 0x380+ID */
+void Motor_DecodeSyncAck(const CanFrame *f, MotorSyncAck *out)
+{
+    if (f == 0 || out == 0) return;
+    memset(out, 0, sizeof(*out));
+    if (f->dlc < 4u) return;
+    out->group  = f->data[0];
+    out->seq    = can_get_u16(&f->data[1]);
+    out->status = f->data[3];
+}
+
+/* v1.4: 组 SYNC 广播 0x080 负载 {group, seq, action} */
+void Motor_EncodeSync(uint8_t out[4], uint8_t group, uint16_t seq, uint8_t action)
+{
+    if (out == 0) return;
+    out[0] = group;
+    can_put_u16(&out[1], seq);
+    out[3] = action;
 }

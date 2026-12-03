@@ -25,15 +25,10 @@ extern "C" {
 #endif
 
 /* ========================================================================= */
-/*  一、端口枚举 (预留多串口, 命名带 P 前缀避开 CMSIS 外设宏 UART4/UART5)       */
+/*  一、端口枚举 (本板仅启用 USART1)       */
 /* ========================================================================= */
 typedef enum {
-    UART_P1 = 0,   /* USART1  PA9(TX) PA10(RX)  APB2 AF7  DMA2-S7(TX) DMA2-S2(RX) */
-    UART_P2 = 1,   /* USART2  PA2(TX) PA3(RX)   APB1 AF7  DMA1-S6(TX) DMA1-S5(RX) */
-    UART_P3 = 2,   /* USART3  PB10(TX) PB11(RX) APB1 AF7                         */
-    UART_P4 = 3,   /* UART4                                                      */
-    UART_P5 = 4,   /* UART5                                                      */
-    UART_P6 = 5,   /* USART6  PC6(TX) PC7(RX)   APB2 AF8                         */
+    UART_P1 = 0,   /* USART1 PA9(TX)/PA10(RX), DMA1 CH4(TX)/CH5(RX) */
     UART_PMAX
 } UART_Port;
 

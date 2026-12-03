@@ -47,11 +47,15 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Lib/mt6701.c
     Core/Lib/uart.c
+    Core/Lib/output_gpio.c
+    Core/Lib/relay_control.c
     Core/Lib/tmc2209.c
     Core/Lib/motor_pid.c
     Core/Lib/motor_stepper.c
     Core/Lib/can.c
     Core/Lib/motor_can.c
+    Core/Lib/motor_profile.c
+    Core/Lib/motor_feedback.c
 )
 
 # Add include paths

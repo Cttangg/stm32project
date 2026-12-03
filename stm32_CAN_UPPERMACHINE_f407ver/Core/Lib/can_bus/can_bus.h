@@ -31,6 +31,7 @@ extern "C" {
 #define CAN_FUNC_RPDO1   0x4u
 #define CAN_FUNC_TPDO2   0x5u
 #define CAN_FUNC_RPDO2   0x6u
+#define CAN_FUNC_SYNC_ACK 0x7u   /* v1.4: 0x380+ID */
 #define CAN_FUNC_TSDO    0xBu
 #define CAN_FUNC_RSDO    0xCu
 #define CAN_FUNC_HB      0xEu
