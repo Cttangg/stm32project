@@ -36,3 +36,11 @@ git push
 ```
 
 若要显式采用子仓库 main 的最新版本，运行 `git submodule update --remote --merge puzzle_robot`，检查变更后再提交指针。普通 `git pull` 不会自动跟随子仓库 main；集合仓库固定引用一个已推送的提交。
+
+## 循迹小车
+
+`stm32_Integrated_Track_Tracking_Car/` 是独立公开仓库 [Cttangg/stm32_Integrated_Track_Tracking_Car](https://github.com/Cttangg/stm32_Integrated_Track_Tracking_Car) 的子模块，保留原目录位置和独立历史。
+
+工程基于 STM32F103C8T6，当前已接入 UART、八路灰度、按键、OLED 与 ICM45686。进入该目录查看 README，独立运行 CMake 构建和 IMU/OLED 主机测试。
+
+与拼图工程相同，先提交并推送子仓库，再在集合仓库暂存 `stm32_Integrated_Track_Tracking_Car` 并提交版本指针。全量初始化或更新两个子模块使用 `git submodule update --init --recursive`。
