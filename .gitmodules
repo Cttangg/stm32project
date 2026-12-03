@@ -1,0 +1,8 @@
+[submodule "puzzle_robot"]
+	path = puzzle_robot
+	url = https://github.com/Cttangg/puzzle_robot.git
+	branch = main
+[submodule "stm32_Integrated_Track_Tracking_Car"]
+	path = stm32_Integrated_Track_Tracking_Car
+	url = https://github.com/Cttangg/stm32_Integrated_Track_Tracking_Car.git
+	branch = main
